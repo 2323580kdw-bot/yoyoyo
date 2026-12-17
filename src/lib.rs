@@ -1,5 +1,8 @@
 
 pub mod scope;
+pub mod scope_visitor;
+
+pub use scope_visitor::ScopeVisitor;
 
 pub use scope::{
     Reference,
@@ -139,7 +142,7 @@ pub fn engine_info() -> String {
 }
 
 // ============================================
-// LUUA VALIDATION
+// LUAU VALIDATION
 // ============================================
 
 #[wasm_bindgen]
