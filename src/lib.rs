@@ -1,31 +1,40 @@
 
+pub mod scope;
+
+pub use scope::{
+    Reference,
+    ReferenceId,
+    ReferenceKind,
+    RenameSuggestion,
+    Scope,
+    ScopeError,
+    ScopeGraph,
+    ScopeId,
+    ScopeKind,
+    SourceSpan,
+    Symbol,
+    SymbolId,
+    SymbolKind,
+};
+
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-const ENGINE_VERSION: &str = "MoonVeil 0.1.0";
+use full_moon::ast::Ast;
+
+// ============================================
+// ENGINE CONFIGURATION
+// ============================================
+
+const ENGINE_NAME: &str = "MoonVeil";
+const ENGINE_VERSION: &str = "0.1.0";
+const PARSER_NAME: &str = "Full Moon";
+
 const MAX_SOURCE_SIZE: usize = 1024 * 1024;
 
 // ============================================
-// RESPONSE STRUCTURES
+// RESPONSE TYPES
 // ============================================
-
-#[derive(Serialize)]
-struct AnalysisSuccess {
-    ok: bool,
-    engine: &'static str,
-    parser: &'static str,
-    source_bytes: usize,
-    top_level_statements: usize,
-    ast_valid: bool,
-    roundtrip_matches: bool,
-}
-
-#[derive(Serialize)]
-struct AnalysisFailure {
-    ok: bool,
-    engine: &'static str,
-    errors: Vec<String>,
-}
 
 #[derive(Serialize)]
 struct EngineInfo {
@@ -36,14 +45,75 @@ struct EngineInfo {
     parser: &'static str,
 }
 
+#[derive(Serialize)]
+struct AnalysisSuccess {
+    ok: bool,
+    engine: &'static str,
+    version: &'static str,
+    parser: &'static str,
+
+    source_bytes: usize,
+    top_level_statements: usize,
+
+    ast_valid: bool,
+    roundtrip_matches: bool,
+}
+
+#[derive(Serialize)]
+struct AnalysisFailure {
+    ok: bool,
+    engine: &'static str,
+    version: &'static str,
+    errors: Vec<String>,
+}
+
 // ============================================
-// JSON HELPERS
+// JSON SERIALIZATION
 // ============================================
 
-fn encode_json<T: Serialize>(value: &T) -> String {
+fn to_json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| {
-        r#"{"ok":false,"error":"JSON serialization failed"}"#.to_string()
+        String::from(
+            r#"{"ok":false,"error":"JSON serialization failed"}"#
+        )
     })
+}
+
+// ============================================
+// SOURCE VALIDATION
+// ============================================
+
+fn validate_source_size(source: &str) -> Result<(), String> {
+    if source.len() > MAX_SOURCE_SIZE {
+        return Err(
+            "Source exceeds the 1 MB size limit".to_string()
+        );
+    }
+
+    Ok(())
+}
+
+// ============================================
+// FULL MOON PARSER
+// ============================================
+
+fn parse_source(source: &str) -> Result<Ast, Vec<String>> {
+    if let Err(error) = validate_source_size(source) {
+        return Err(vec![error]);
+    }
+
+    match full_moon::parse(source) {
+        Ok(ast) => Ok(ast),
+
+        Err(errors) => {
+            let messages = errors
+                .into_iter()
+                .map(|error| error.to_string())
+                .collect();
+
+            Err(messages)
+        }
+    }
 }
 
 // ============================================
@@ -57,46 +127,23 @@ pub fn engine_version() -> String {
 
 #[wasm_bindgen]
 pub fn engine_info() -> String {
-    encode_json(&EngineInfo {
-        name: "MoonVeil",
+    let info = EngineInfo {
+        name: ENGINE_NAME,
         version: ENGINE_VERSION,
         language: "Luau",
         runtime: "WebAssembly",
-        parser: "Full Moon",
-    })
+        parser: PARSER_NAME,
+    };
+
+    to_json(&info)
 }
 
 // ============================================
-// LUAU PARSER
-// ============================================
-
-fn parse_source(
-    source: &str,
-) -> Result<full_moon::ast::Ast, Vec<String>> {
-    match full_moon::parse(source) {
-        Ok(ast) => Ok(ast),
-
-        Err(errors) => {
-            let messages = errors
-                .into_iter()
-                .map(|error| error.error_message().to_string())
-                .collect();
-
-            Err(messages)
-        }
-    }
-}
-
-// ============================================
-// SOURCE VALIDATION
+// LUUA VALIDATION
 // ============================================
 
 #[wasm_bindgen]
 pub fn validate_luau(source: &str) -> bool {
-    if source.len() > MAX_SOURCE_SIZE {
-        return false;
-    }
-
     parse_source(source).is_ok()
 }
 
@@ -106,23 +153,14 @@ pub fn validate_luau(source: &str) -> bool {
 
 #[wasm_bindgen]
 pub fn analyze_luau(source: &str) -> String {
-    if source.len() > MAX_SOURCE_SIZE {
-        return encode_json(&AnalysisFailure {
-            ok: false,
-            engine: ENGINE_VERSION,
-            errors: vec![
-                "Source exceeds the 1 MB size limit".to_string()
-            ],
-        });
-    }
-
     let ast = match parse_source(source) {
         Ok(ast) => ast,
 
         Err(errors) => {
-            return encode_json(&AnalysisFailure {
+            return to_json(&AnalysisFailure {
                 ok: false,
-                engine: ENGINE_VERSION,
+                engine: ENGINE_NAME,
+                version: ENGINE_VERSION,
                 errors,
             });
         }
@@ -134,38 +172,87 @@ pub fn analyze_luau(source: &str) -> String {
 
     let result = AnalysisSuccess {
         ok: true,
-        engine: ENGINE_VERSION,
-        parser: "Full Moon",
+        engine: ENGINE_NAME,
+        version: ENGINE_VERSION,
+        parser: PARSER_NAME,
+
         source_bytes: source.len(),
         top_level_statements: statement_count,
+
         ast_valid: true,
         roundtrip_matches: regenerated_source == source,
     };
 
-    encode_json(&result)
+    to_json(&result)
 }
 
 // ============================================
-// LOSSLESS AST ROUNDTRIP
+// AST DEBUG OUTPUT
 // ============================================
 
 #[wasm_bindgen]
-pub fn roundtrip_luau(source: &str) -> Result<String, JsValue> {
-    if source.len() > MAX_SOURCE_SIZE {
-        return Err(JsValue::from_str(
-            "Source exceeds the 1 MB size limit"
-        ));
-    }
+pub fn dump_ast(source: &str) -> Result<String, JsValue> {
+    let ast = parse_source(source)
+        .map_err(|errors| {
+            JsValue::from_str(&errors.join("\n"))
+        })?;
 
-    let ast = parse_source(source).map_err(|errors| {
-        JsValue::from_str(&errors.join("\n"))
-    })?;
+    Ok(format!("{:#?}", ast))
+}
+
+// ============================================
+// LOSSLESS SOURCE ROUNDTRIP
+// ============================================
+
+#[wasm_bindgen]
+pub fn roundtrip_luau(
+    source: &str,
+) -> Result<String, JsValue> {
+    let ast = parse_source(source)
+        .map_err(|errors| {
+            JsValue::from_str(&errors.join("\n"))
+        })?;
 
     Ok(ast.to_string())
 }
 
 // ============================================
-// BASIC ENGINE TESTS
+// SCOPE GRAPH INITIALIZATION
+// ============================================
+
+pub fn create_scope_graph() -> ScopeGraph {
+    ScopeGraph::new()
+}
+
+// ============================================
+// SCOPE GRAPH STATISTICS
+// ============================================
+
+#[derive(Serialize)]
+struct ScopeStatistics {
+    scopes: usize,
+    symbols: usize,
+    references: usize,
+    upvalues: usize,
+    unresolved: usize,
+}
+
+pub fn scope_statistics(
+    graph: &ScopeGraph,
+) -> String {
+    let stats = ScopeStatistics {
+        scopes: graph.scope_count(),
+        symbols: graph.symbol_count(),
+        references: graph.reference_count(),
+        upvalues: graph.upvalue_count(),
+        unresolved: graph.unresolved_count(),
+    };
+
+    to_json(&stats)
+}
+
+// ============================================
+// ENGINE TESTS
 // ============================================
 
 #[cfg(test)]
@@ -179,9 +266,7 @@ mod tests {
             print(message)
         "#;
 
-        let result = parse_source(source);
-
-        assert!(result.is_ok());
+        assert!(parse_source(source).is_ok());
     }
 
     #[test]
@@ -192,8 +277,9 @@ mod tests {
     }
 
     #[test]
-    fn preserves_source_after_roundtrip() {
-        let source = "-- test\nlocal value = 123\nprint(value)\n";
+    fn preserves_source_roundtrip() {
+        let source =
+            "-- MoonVeil test\nlocal value = 123\nprint(value)\n";
 
         let ast = parse_source(source).unwrap();
 
@@ -202,10 +288,51 @@ mod tests {
 
     #[test]
     fn counts_top_level_statements() {
-        let source = "local a = 1\nlocal b = 2\nprint(a + b)";
+        let source =
+            "local a = 1\nlocal b = 2\nprint(a + b)";
 
         let ast = parse_source(source).unwrap();
 
         assert_eq!(ast.nodes().stmts().count(), 3);
+    }
+
+    #[test]
+    fn initializes_scope_graph() {
+        let graph = create_scope_graph();
+
+        assert_eq!(graph.scope_count(), 1);
+        assert_eq!(graph.symbol_count(), 0);
+    }
+
+    #[test]
+    fn scope_graph_supports_declarations() {
+        let mut graph = create_scope_graph();
+
+        let result = graph.declare(
+            "player",
+            SymbolKind::Local,
+            SourceSpan::new(0, 6),
+            6,
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(graph.symbol_count(), 1);
+    }
+
+    #[test]
+    fn engine_information_is_available() {
+        assert_eq!(engine_version(), ENGINE_VERSION);
+
+        let info = engine_info();
+
+        assert!(info.contains("MoonVeil"));
+        assert!(info.contains("Full Moon"));
+    }
+
+    #[test]
+    fn rejects_oversized_source() {
+        let source = "a".repeat(MAX_SOURCE_SIZE + 1);
+
+        assert!(parse_source(&source).is_err());
     }
 }
